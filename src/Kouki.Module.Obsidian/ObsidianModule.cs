@@ -17,7 +17,7 @@ namespace Kouki.Module.Obsidian;
 /// и не пишет: ими владеет расширение Obsidian, стороны синхронизируются по журналу
 /// изменений модуля. Живёт в отдельном репозитории и не входит в <c>Kouki.slnx</c>.
 /// </remarks>
-public sealed class ObsidianModule : IKoukiWebModule
+public sealed class ObsidianModule : IKoukiWebModule, IHookModule
 {
     /// <summary>Идентификатор модуля в <c>module.json</c> и каталоге модулей.</summary>
     public const string ModuleId = "obsidian";
@@ -38,9 +38,13 @@ public sealed class ObsidianModule : IKoukiWebModule
     public IReadOnlyCollection<Assembly> CommandAssemblies { get; } = new[] { typeof(ObsidianModule).Assembly };
 
     /// <inheritdoc />
+    public IReadOnlyList<HookDescriptor> Hooks => global::Kouki.Module.Obsidian.Hooks.ObsidianHooks.Descriptors;
+
+    /// <inheritdoc />
     public void ConfigureServices(IServiceCollection services)
     {
         services.AddObsidian();
+        services.AddSingleton<IHookProvider, global::Kouki.Module.Obsidian.Hooks.ObsidianStateHookProvider>();
     }
 
     /// <summary>
