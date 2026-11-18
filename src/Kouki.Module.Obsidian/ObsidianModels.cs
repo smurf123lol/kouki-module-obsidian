@@ -131,3 +131,32 @@ public sealed record ObsidianSearchHit(
 /// <param name="MaxChangeId">Максимальный <c>last_change_id</c> (0 — курсоров нет).</param>
 /// <param name="PendingSync"><c>true</c>, если голова ещё не применена ни одним клиентом.</param>
 public sealed record ObsidianCursorInfo(int CursorCount, long MaxChangeId, bool PendingSync);
+
+/// <summary>Изменение в канале синхронизации: журнал + голова целиком для головного изменения.</summary>
+/// <param name="ChangeId">Идентификатор изменения (растёт монотонно).</param>
+/// <param name="NoteId">Идентификатор заметки.</param>
+/// <param name="Path">Путь заметки в vault.</param>
+/// <param name="Source">Источник изменения (mcp, extension, human, test).</param>
+/// <param name="Author">Автор изменения.</param>
+/// <param name="CreatedAt">Время изменения.</param>
+/// <param name="Operation">create | update | append | conflict-resolve.</param>
+/// <param name="BaseChangeId">База изменения (null у create).</param>
+/// <param name="BeforeHash">Хеш до изменения (null у create).</param>
+/// <param name="AfterHash">Хеш после изменения.</param>
+/// <param name="ForwardDiff">Прямой дифф (null у create).</param>
+/// <param name="ReverseDiff">Обратный дифф.</param>
+/// <param name="HeadContent">Полный текст головы; null, если изменение уже не голова.</param>
+public sealed record ObsidianChannelChange(
+    long ChangeId,
+    string NoteId,
+    string Path,
+    string Source,
+    string Author,
+    DateTimeOffset CreatedAt,
+    string Operation,
+    long? BaseChangeId,
+    string? BeforeHash,
+    string AfterHash,
+    string? ForwardDiff,
+    string? ReverseDiff,
+    string? HeadContent);

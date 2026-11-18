@@ -45,7 +45,11 @@ public sealed class ObsidianOptions
                 ?? Path.Combine(AppContext.BaseDirectory, "obsidian.sqlite"),
             VaultId = ReadString("Kouki__Obsidian__VaultId") ?? DefaultVaultId,
             Author = ReadString("Kouki__Obsidian__Author") ?? DefaultAuthor,
-            SyncToken = ReadString("Kouki__Obsidian__SyncToken") ?? string.Empty,
+            // Токен канала в спеке T140 §2.4 задаётся как Kouki__Obsidian__Token;
+            // SyncToken — прежнее имя, оставлено синонимом.
+            SyncToken = ReadString("Kouki__Obsidian__Token")
+                ?? ReadString("Kouki__Obsidian__SyncToken")
+                ?? string.Empty,
             MaxChangesPerPage = ReadInt("Kouki__Obsidian__MaxChangesPerPage") ?? DefaultMaxChangesPerPage,
         };
     }

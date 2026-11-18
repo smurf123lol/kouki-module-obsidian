@@ -1,6 +1,10 @@
 using System.Reflection;
 using Kouki.Kagedama.Contracts.Modules;
+using Kouki.Module.Obsidian.Channel;
 using Kouki.Module.Obsidian.DependencyInjection;
+using Kouki.PluginHost;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Kouki.Module.Obsidian;
@@ -13,7 +17,7 @@ namespace Kouki.Module.Obsidian;
 /// и не пишет: ими владеет расширение Obsidian, стороны синхронизируются по журналу
 /// изменений модуля. Живёт в отдельном репозитории и не входит в <c>Kouki.slnx</c>.
 /// </remarks>
-public sealed class ObsidianModule : IKoukiModule
+public sealed class ObsidianModule : IKoukiWebModule
 {
     /// <summary>Идентификатор модуля в <c>module.json</c> и каталоге модулей.</summary>
     public const string ModuleId = "obsidian";
@@ -37,5 +41,15 @@ public sealed class ObsidianModule : IKoukiModule
     public void ConfigureServices(IServiceCollection services)
     {
         services.AddObsidian();
+    }
+
+    /// <summary>
+    /// Канал синхронизации расширения: <c>/api/obsidian/*</c> с Bearer-токеном.
+    /// </summary>
+    /// <param name="endpoints">Маршруты хоста.</param>
+    public void MapEndpoints(IEndpointRouteBuilder endpoints)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        endpoints.MapObsidianChannelApi();
     }
 }

@@ -247,6 +247,105 @@ public sealed class ObsidianStore
         return changes;
     }
 
+    /// <summary>Изменения канала синхронизации: журнал с головным текстом (только для голов).</summary>
+    /// <param name="sinceChangeId">Отдавать изменения с <c>change_id &gt; sinceChangeId</c>.</param>
+    /// <param name="limit">Максимум строк.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Изменения по возрастанию <c>change_id</c>.</returns>
+    public async Task<IReadOnlyList<ObsidianChannelChange>> ListChannelChangesAsync(
+        long sinceChangeId,
+        int limit,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT c.change_id, c.note_id, n.path, c.source, c.author, c.created_at, c.operation,
+                   c.base_change_id, c.before_hash, c.after_hash, c.forward_diff, c.reverse_diff,
+                   CASE WHEN c.change_id = n.head_change_id THEN n.head_content ELSE NULL END
+            FROM changes c JOIN notes n ON n.id = c.note_id
+            WHERE c.change_id > $since
+            ORDER BY c.change_id
+            LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$since", sinceChangeId);
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianChannelChange> changes = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            changes.Add(new ObsidianChannelChange(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                ParseTimestamp(reader.GetString(5)),
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.GetString(9),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12)));
+        }
+
+        return changes;
+    }
+
+    /// <summary>Глобальная голова журнала: максимальный <c>change_id</c> (0 — журнал пуст).</summary>
+    public async Task<long> GetLastChangeIdAsync(CancellationToken ct = default)
+    {
+        await using SqliteConnection connection = await OpenAsync(ct);
+        object? result = await ScalarAsync(connection, null, "SELECT COALESCE(MAX(change_id), 0) FROM changes;", ct);
+        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Регистрирует конфликт, увиденное расширением: голова заметки не меняется,
+    /// проигравший текст уходит в <c>conflicts.losing_content</c>.
+    /// </summary>
+    /// <param name="noteId">Идентификатор заметки.</param>
+    /// <param name="source">Источник конфликта (обычно extension).</param>
+    /// <param name="baseChangeId">База, на которой расширение правило текст.</param>
+    /// <param name="losingContent">Проигравший текст.</param>
+    /// <param name="note">Пояснение для человека.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Идентификатор строки конфликта.</returns>
+    public async Task<long> RegisterConflictAsync(
+        string noteId,
+        string source,
+        long? baseChangeId,
+        string losingContent,
+        string? note,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        ValidateSource(source);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteTransaction transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+        ObsidianNote? stored = await ReadNoteAsync(connection, transaction, "id = $id", [("$id", noteId)], ct);
+        if (stored is null)
+        {
+            throw new InvalidOperationException($"Заметка '{noteId}' не найдена: зарегистрировать конфликт некуда.");
+        }
+
+        long conflictId = await InsertConflictAsync(
+            connection,
+            transaction,
+            noteId,
+            DateTimeOffset.UtcNow,
+            source,
+            baseChangeId,
+            stored.HeadChangeId,
+            losingContent,
+            note,
+            ct);
+        await transaction.CommitAsync(ct);
+        return conflictId;
+    }
+
     /// <summary>Зарегистрированные конфликты заметки (новые первыми).</summary>
     public async Task<IReadOnlyList<ObsidianConflict>> GetConflictsAsync(
         string noteId,
