@@ -1,4 +1,6 @@
 using Kouki.Module.Obsidian;
+using Kouki.Module.Obsidian.Commands;
+using Kouki.Mugura.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -22,6 +24,11 @@ public static class ObsidianServiceCollectionExtensions
             ObsidianOptions resolved = sp.GetRequiredService<ObsidianOptions>();
             return new ObsidianStore(resolved);
         });
+
+        // Команды живут в этой же сборке; AddMugura идемпотентен (TryAdd*), а если хост
+        // зарегистрировал реестр команд раньше (union сборок из PluginLoader), этот вызов
+        // ничего не перерегистрирует.
+        services.AddMugura(typeof(ObsidianListHandler).Assembly);
         return services;
     }
 }

@@ -206,7 +206,7 @@ public sealed class ObsidianStoreTests : IDisposable
         using SqliteConnection connection = new($"Data Source={_store.DatabasePath}; Mode=ReadOnly; Pooling=false");
         connection.Open();
 
-        Assert.Equal(1L, Scalar(connection, "PRAGMA user_version;"));
+        Assert.Equal((long)ObsidianStore.CurrentSchemaVersion, Scalar(connection, "PRAGMA user_version;"));
         Assert.Equal("wal", Text(connection, "PRAGMA journal_mode;").ToLowerInvariant());
         Assert.Equal(4L, Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('notes','changes','conflicts','cursors');"));
         Assert.Equal(3L, Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'ix_%';"));

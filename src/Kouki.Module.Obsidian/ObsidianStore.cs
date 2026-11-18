@@ -21,7 +21,7 @@ namespace Kouki.Module.Obsidian;
 public sealed class ObsidianStore
 {
     /// <summary>Версия схемы БД модуля (PRAGMA user_version).</summary>
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     private const string Schema = """
         CREATE TABLE IF NOT EXISTS notes (
@@ -70,6 +70,19 @@ public sealed class ObsidianStore
         CREATE INDEX IF NOT EXISTS ix_changes_note ON changes (note_id, change_id);
         CREATE INDEX IF NOT EXISTS ix_conflicts_note ON conflicts (note_id);
         CREATE INDEX IF NOT EXISTS ix_notes_path ON notes (vault_id, path);
+        """;
+
+    /// <summary>
+    /// Полнотекстовый индекс (FTS5) по головам заметок для <c>obsidian_search</c>.
+    /// Обновляется в той же транзакции, что и <c>changes</c>, поэтому поиск не отстаёт от головы.
+    /// </summary>
+    private const string SearchSchema = """
+        CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+            note_id UNINDEXED,
+            path UNINDEXED,
+            content,
+            tokenize = 'unicode61'
+        );
         """;
 
     private readonly ObsidianOptions _options;
@@ -278,6 +291,11 @@ public sealed class ObsidianStore
     }
 
     /// <summary>Дописывает содержимое в конец заметки (база — текущая голова).</summary>
+    /// <remarks>
+    /// Если заметки нет, создаёт её с переданным содержимым: контракт команды
+    /// <c>obsidian_append</c> — «эквивалент write с content = head + append», а у
+    /// несуществующей заметки голова пустая.
+    /// </remarks>
     public Task<ObsidianWriteResult> AppendAsync(ObsidianAppendRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -385,6 +403,99 @@ public sealed class ObsidianStore
         return current;
     }
 
+    /// <summary>Полнотекстовый поиск по головам заметок (FTS5, BM25, snippet).</summary>
+    /// <param name="query">Поисковый запрос FTS5.</param>
+    /// <param name="limit">Сколько совпадений вернуть.</param>
+    /// <param name="pathPrefix">Ограничить каталогом vault; <c>null</c> — весь vault.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Совпадения в порядке убывания релевантности (<c>score = -bm25</c>).</returns>
+    public async Task<IReadOnlyList<ObsidianSearchHit>> SearchAsync(
+        string query,
+        int limit = 20,
+        string? pathPrefix = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        bool filtered = !string.IsNullOrWhiteSpace(pathPrefix);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = filtered
+            ? """
+              SELECT notes_fts.note_id, notes.path,
+                     snippet(notes_fts, 2, '<b>', '</b>', '…', 12) AS snippet,
+                     -bm25(notes_fts) AS score,
+                     notes.head_change_id, notes.updated_at
+              FROM notes_fts JOIN notes ON notes.id = notes_fts.note_id
+              WHERE notes_fts MATCH $query AND notes.path LIKE $prefix ESCAPE '\'
+              ORDER BY score DESC LIMIT $limit;
+              """
+            : """
+              SELECT notes_fts.note_id, notes.path,
+                     snippet(notes_fts, 2, '<b>', '</b>', '…', 12) AS snippet,
+                     -bm25(notes_fts) AS score,
+                     notes.head_change_id, notes.updated_at
+              FROM notes_fts JOIN notes ON notes.id = notes_fts.note_id
+              WHERE notes_fts MATCH $query
+              ORDER BY score DESC LIMIT $limit;
+              """;
+        command.Parameters.AddWithValue("$query", query);
+        if (filtered)
+        {
+            command.Parameters.AddWithValue("$prefix", EscapeLike(NormalizePath(pathPrefix!)) + "%");
+        }
+
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianSearchHit> hits = [];
+        try
+        {
+            await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                hits.Add(new ObsidianSearchHit(
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetDouble(3),
+                    reader.GetInt64(4),
+                    ParseTimestamp(reader.GetString(5))));
+            }
+        }
+        catch (SqliteException exception) when (exception.SqliteErrorCode == 1)
+        {
+            throw new InvalidOperationException($"Некорректный поисковый запрос: {exception.Message}", exception);
+        }
+
+        return hits;
+    }
+
+    /// <summary>Сводка курсоров синхронизации по заметке.</summary>
+    /// <param name="noteId">Идентификатор заметки.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Количество курсоров, максимальный из них и <c>pendingSync</c>.</returns>
+    public async Task<ObsidianCursorInfo> GetCursorInfoAsync(string noteId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*), COALESCE(MAX(last_change_id), 0),
+                   (SELECT head_change_id FROM notes WHERE id = $id)
+            FROM cursors;
+            """;
+        command.Parameters.AddWithValue("$id", noteId);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+        {
+            throw new InvalidOperationException("Не удалось прочитать курсоры синхронизации.");
+        }
+
+        int cursorCount = reader.GetInt32(0);
+        long maxChangeId = reader.GetInt64(1);
+        long headChangeId = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+        return new ObsidianCursorInfo(cursorCount, maxChangeId, cursorCount == 0 || maxChangeId < headChangeId);
+    }
+
     private async Task<ObsidianWriteResult> SaveAsync(
         string path,
         string content,
@@ -424,6 +535,7 @@ public sealed class ObsidianStore
             await ExecuteAsync(connection, transaction,
                 "UPDATE notes SET head_change_id = $change WHERE id = $id;", ct,
                 ("$change", changeId), ("$id", noteId));
+            await UpdateSearchIndexAsync(connection, transaction, noteId, normalizedPath, content, ct);
             ObsidianNote createdNote = new(noteId, VaultId, normalizedPath, changeId, content, hash, now, now);
             ObsidianChange? createdChange = await ReadChangeAsync(connection, transaction, "change_id = $id",
                 [("$id", changeId)], ct);
@@ -461,6 +573,7 @@ public sealed class ObsidianStore
             """, ct,
             ("$change", insertedChangeId), ("$content", content), ("$hash", afterHash),
             ("$updated", FormatTimestamp(now)), ("$id", note.Id));
+        await UpdateSearchIndexAsync(connection, transaction, note.Id, normalizedPath, content, ct);
         ObsidianNote updatedNote = note with
         {
             HeadChangeId = insertedChangeId,
@@ -491,15 +604,41 @@ public sealed class ObsidianStore
                 $"Схема obsidian.sqlite версии {version} новее поддерживаемой {CurrentSchemaVersion}.");
         }
 
+        if (version < 1)
+        {
+            ApplySchema(connection, Schema);
+        }
+
+        if (version < 2)
+        {
+            ApplySchema(connection, SearchSchema);
+            RebuildSearchIndex(connection);
+        }
+
         if (version < CurrentSchemaVersion)
         {
-            using SqliteCommand schema = connection.CreateCommand();
-            schema.CommandText = Schema;
-            schema.ExecuteNonQuery();
             using SqliteCommand stamp = connection.CreateCommand();
             stamp.CommandText = $"PRAGMA user_version={CurrentSchemaVersion};";
             stamp.ExecuteNonQuery();
         }
+    }
+
+    private static void ApplySchema(SqliteConnection connection, string sql)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>Перестраивает FTS-индекс из текущих голов заметок (миграция схемы).</summary>
+    private static void RebuildSearchIndex(SqliteConnection connection)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            DELETE FROM notes_fts;
+            INSERT INTO notes_fts (note_id, path, content) SELECT id, path, head_content FROM notes;
+            """;
+        command.ExecuteNonQuery();
     }
 
     private SqliteConnection OpenConnection()
@@ -552,6 +691,28 @@ public sealed class ObsidianStore
         }
 
         await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task UpdateSearchIndexAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string noteId,
+        string path,
+        string content,
+        CancellationToken ct)
+    {
+        await ExecuteAsync(
+            connection,
+            transaction,
+            "DELETE FROM notes_fts WHERE note_id = $id;",
+            ct,
+            ("$id", noteId));
+        await ExecuteAsync(
+            connection,
+            transaction,
+            "INSERT INTO notes_fts (note_id, path, content) VALUES ($id, $path, $content);",
+            ct,
+            ("$id", noteId), ("$path", path), ("$content", content));
     }
 
     private static async Task<long> InsertChangeAsync(

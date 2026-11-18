@@ -110,3 +110,24 @@ public sealed record ObsidianWriteResult(
     ObsidianConflict? Conflict,
     bool Created,
     bool Changed);
+
+/// <summary>Совпадение полнотекстового поиска по головам заметок.</summary>
+/// <param name="Id">Идентификатор заметки.</param>
+/// <param name="Path">Путь заметки в vault.</param>
+/// <param name="Snippet">Окно текста вокруг совпадения (с подсветкой <c>&lt;b&gt;</c>).</param>
+/// <param name="Score">Релевантность: <c>-bm25</c>, больше — лучше.</param>
+/// <param name="HeadChangeId">Текущая голова заметки.</param>
+/// <param name="UpdatedAt">Время обновления головы.</param>
+public sealed record ObsidianSearchHit(
+    string Id,
+    string Path,
+    string Snippet,
+    double Score,
+    long HeadChangeId,
+    DateTimeOffset UpdatedAt);
+
+/// <summary>Сводка курсоров синхронизации для истории заметки.</summary>
+/// <param name="CursorCount">Сколько клиентов зарегистрировали курсор.</param>
+/// <param name="MaxChangeId">Максимальный <c>last_change_id</c> (0 — курсоров нет).</param>
+/// <param name="PendingSync"><c>true</c>, если голова ещё не применена ни одним клиентом.</param>
+public sealed record ObsidianCursorInfo(int CursorCount, long MaxChangeId, bool PendingSync);
