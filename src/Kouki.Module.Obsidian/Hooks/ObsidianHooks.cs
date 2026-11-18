@@ -57,7 +57,9 @@ public sealed class ObsidianStateHookProvider(ObsidianStore store) : IHookProvid
             ["pendingSyncNotes"] = pendingSync,
         };
 
-        long seq = unchecked((lastChangeId * 31) + notes.Count);
+        // seq — FNV-1a по телу: меняется, когда меняется любой из трёх документированных
+        // компонентов (notes, lastChangeId, pendingSyncNotes), а не только голова журнала.
+        long seq = SeqHash.Of(data);
 
         return new HookEnvelope(
             ObsidianHooks.State,
@@ -70,5 +72,24 @@ public sealed class ObsidianStateHookProvider(ObsidianStore store) : IHookProvid
             HasMore: false,
             TtlMs: 10_000,
             data);
+    }
+}
+
+/// <summary>Стабильная свёртка тела хука в seq (FNV-1a): меняется при любом изменении data.</summary>
+internal static class SeqHash
+{
+    public static long Of(JsonNode data)
+    {
+        unchecked
+        {
+            ulong hash = 14695981039346656037UL;
+            foreach (char c in data.ToJsonString())
+            {
+                hash ^= c;
+                hash *= 1099511628211UL;
+            }
+
+            return (long)(hash & 0x7FFF_FFFF_FFFF_FFFFUL);
+        }
     }
 }
