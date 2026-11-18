@@ -224,6 +224,20 @@ public sealed class ObsidianStoreTests : IDisposable
         Assert.Equal(3, (await _store.ListNotesAsync()).Count);
     }
 
+    [Fact]
+    public async Task List_notes_prefix_handles_like_special_characters()
+    {
+        await _store.WriteAsync(Write("my_notes/a.md", "a"));
+        await _store.WriteAsync(Write("my-notes/b.md", "b"));
+        await _store.WriteAsync(Write("100%/c.md", "c"));
+
+        // '_' и '%' в префиксе — литералы, а не шаблон LIKE.
+        Assert.Single(await _store.ListNotesAsync("my_notes/"));
+        Assert.Single(await _store.ListNotesAsync("my-notes/"));
+        Assert.Single(await _store.ListNotesAsync("100%/"));
+        Assert.Equal(3, (await _store.ListNotesAsync()).Count);
+    }
+
     private static ObsidianWriteRequest Write(string path, string content, long? baseChangeId = null)
         => new(path, content, ObsidianSources.Mcp, "tester", baseChangeId);
 

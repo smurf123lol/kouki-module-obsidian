@@ -157,7 +157,7 @@ public sealed class ObsidianStore
         {
             command.CommandText = """
                 SELECT id, vault_id, path, head_change_id, head_content, head_hash, created_at, updated_at
-                FROM notes WHERE vault_id = $vault AND path LIKE $prefix ORDER BY path LIMIT $limit;
+                FROM notes WHERE vault_id = $vault AND path LIKE $prefix ESCAPE '\' ORDER BY path LIMIT $limit;
                 """;
             command.Parameters.AddWithValue("$vault", VaultId);
             command.Parameters.AddWithValue("$prefix", EscapeLike(NormalizePath(pathPrefix)) + "%");
@@ -689,8 +689,14 @@ public sealed class ObsidianStore
         return path.Replace('\\', '/').Trim().Trim('/');
     }
 
+    /// <summary>
+    /// Экранирует спецсимволы LIKE для использования с <c>ESCAPE '\'</c>.
+    /// Обязательно сначала сам обратный слеш: он — символ экранирования в шаблоне.
+    /// </summary>
+    /// <param name="value">Сырое значение.</param>
+    /// <returns>Значение для LIKE-шаблона.</returns>
     private static string EscapeLike(string value)
-        => value.Replace("%", "\\%").Replace("_", "\\_");
+        => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
     private static void ValidateAuthor(string author)
         => ArgumentException.ThrowIfNullOrWhiteSpace(author);
