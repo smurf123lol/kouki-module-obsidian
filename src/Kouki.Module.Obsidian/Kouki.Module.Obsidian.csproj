@@ -15,10 +15,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\..\Kouki\Kouki.PluginHost\Kouki.PluginHost.csproj" />
-    <ProjectReference Include="..\..\..\..\Kouki\Shimi\Shimi.csproj" />
-    <ProjectReference Include="..\..\..\..\Kouki\Kouki.Mugura\Kouki.Mugura.csproj" />
-    <ProjectReference Include="..\..\..\..\Kouki\Kouki.Kagedama.Contracts\Kouki.Kagedama.Contracts.csproj" />
+    <ProjectReference Include="$(KoukiRoot)\Kouki.PluginHost\Kouki.PluginHost.csproj" />
+    <ProjectReference Include="$(KoukiRoot)\Shimi\Shimi.csproj" />
+    <ProjectReference Include="$(KoukiRoot)\Kouki.Mugura\Kouki.Mugura.csproj" />
+    <ProjectReference Include="$(KoukiRoot)\Kouki.Kagedama.Contracts\Kouki.Kagedama.Contracts.csproj" />
   </ItemGroup>
 
   <ItemGroup>
