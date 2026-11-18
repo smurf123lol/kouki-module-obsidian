@@ -15,3 +15,8 @@ dotnet test tests/Kouki.Module.Obsidian.Tests/Kouki.Module.Obsidian.Tests.csproj
 
 Модуль ссылается на проекты ядра `../../Kouki/Kouki.Shimi`, `../../Kouki/Kouki.Mugura`,
 `../../Kouki/Kouki.Kagedama.Contracts` и не меняет `Kouki.slnx`/`Kouki.Tests`.
+
+## module.json
+
+`module.json` лежит в корне и копируется в артефакт сборки.
+Поля: `id`, `version` (0.1.0), `apiVersion` (1), `entryAssembly`.

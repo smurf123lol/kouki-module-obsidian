@@ -21,4 +21,8 @@
     <ProjectReference Include="..\..\..\..\Kouki\Kouki.Kagedama.Contracts\Kouki.Kagedama.Contracts.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\module.json" Link="module.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
