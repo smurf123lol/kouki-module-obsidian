@@ -13,5 +13,5 @@ dotnet build kouki-module-obsidian.slnx --artifacts-path ../_scratch/artifacts-t
 dotnet test tests/Kouki.Module.Obsidian.Tests/Kouki.Module.Obsidian.Tests.csproj --artifacts-path ../_scratch/artifacts-t140 -m:1 -nodeReuse:false
 ```
 
-Модуль ссылается на проекты ядра `../Kouki/Kouki.Shimi`, `../Kouki/Kouki.Mugura`,
-`../Kouki/Kouki.Kagedama.Contracts` и не меняет `Kouki.slnx`/`Kouki.Tests`.
+Модуль ссылается на проекты ядра `../../Kouki/Kouki.Shimi`, `../../Kouki/Kouki.Mugura`,
+`../../Kouki/Kouki.Kagedama.Contracts` и не меняет `Kouki.slnx`/`Kouki.Tests`.
