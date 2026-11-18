@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Kouki.Module.Obsidian</RootNamespace>
+    <AssemblyName>Kouki.Module.Obsidian</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Kouki\Shimi\Shimi.csproj" />
+    <ProjectReference Include="..\..\..\Kouki\Kouki.Mugura\Kouki.Mugura.csproj" />
+    <ProjectReference Include="..\..\..\Kouki\Kouki.Kagedama.Contracts\Kouki.Kagedama.Contracts.csproj" />
+  </ItemGroup>
+
+</Project>

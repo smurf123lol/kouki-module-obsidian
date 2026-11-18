@@ -1,0 +1,700 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+
+namespace Kouki.Module.Obsidian;
+
+/// <summary>
+/// Хранилище модуля Obsidian: экземпляр заметки (голова), история изменений обратимыми
+/// диффами, конфликты и курсоры синхронизации в собственной БД <c>obsidian.sqlite</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Модуль — источник правды по содержимому и истории. Файлы vault не читаются и не пишутся:
+/// ими владеет расширение Obsidian, стороны синхронизируются по журналу изменений.
+/// </para>
+/// <para>
+/// Полные версии документов не хранятся: в истории только диффы, целиком лежит только
+/// текущая голова (<c>notes.head_content</c>). Оригинал восстанавливается проходом
+/// обратных диффов от головы назад.
+/// </para>
+/// </remarks>
+public sealed class ObsidianStore
+{
+    /// <summary>Версия схемы БД модуля (PRAGMA user_version).</summary>
+    public const int CurrentSchemaVersion = 1;
+
+    private const string Schema = """
+        CREATE TABLE IF NOT EXISTS notes (
+            id             TEXT PRIMARY KEY,
+            vault_id       TEXT NOT NULL,
+            path           TEXT NOT NULL,
+            head_change_id INTEGER NOT NULL,
+            head_content   TEXT NOT NULL,
+            head_hash      TEXT NOT NULL,
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            UNIQUE (vault_id, path)
+        );
+
+        CREATE TABLE IF NOT EXISTS changes (
+            change_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_id        TEXT NOT NULL REFERENCES notes (id),
+            source         TEXT NOT NULL,
+            author         TEXT NOT NULL,
+            created_at     TEXT NOT NULL,
+            operation      TEXT NOT NULL,
+            base_change_id INTEGER NULL,
+            before_hash    TEXT NULL,
+            after_hash     TEXT NOT NULL,
+            forward_diff   TEXT NULL,
+            reverse_diff   TEXT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS conflicts (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_id         TEXT NOT NULL REFERENCES notes (id),
+            detected_at     TEXT NOT NULL,
+            source          TEXT NOT NULL,
+            base_change_id  INTEGER NULL,
+            head_change_id  INTEGER NOT NULL,
+            losing_content  TEXT NOT NULL,
+            note            TEXT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS cursors (
+            client_id      TEXT PRIMARY KEY,
+            last_change_id INTEGER NOT NULL,
+            updated_at     TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS ix_changes_note ON changes (note_id, change_id);
+        CREATE INDEX IF NOT EXISTS ix_conflicts_note ON conflicts (note_id);
+        CREATE INDEX IF NOT EXISTS ix_notes_path ON notes (vault_id, path);
+        """;
+
+    private readonly ObsidianOptions _options;
+    private readonly string _connectionString;
+
+    /// <summary>Открывает (и при необходимости инициализирует) БД модуля.</summary>
+    /// <param name="options">Настройки модуля: путь к БД, vault и автор по умолчанию.</param>
+    public ObsidianStore(ObsidianOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.DatabasePath))
+        {
+            throw new ArgumentException(
+                "Не задан ObsidianOptions.DatabasePath: модулю Obsidian нужен путь к obsidian.sqlite.",
+                nameof(options));
+        }
+
+        if (string.IsNullOrWhiteSpace(options.VaultId))
+        {
+            throw new ArgumentException("Не задан ObsidianOptions.VaultId: у заметок должен быть vault.", nameof(options));
+        }
+
+        _options = options;
+        DatabasePath = Path.GetFullPath(options.DatabasePath);
+        string? directory = Path.GetDirectoryName(DatabasePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false,
+        }.ToString();
+        Initialize();
+    }
+
+    /// <summary>Абсолютный путь к базе модуля.</summary>
+    public string DatabasePath { get; }
+
+    /// <summary>Идентификатор vault, в котором живут заметки модуля.</summary>
+    public string VaultId => _options.VaultId;
+
+    /// <summary>Голова заметки по идентификатору модуля.</summary>
+    public async Task<ObsidianNote?> GetNoteByIdAsync(string noteId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        return await ReadNoteAsync(connection, null, "id = $id", [("$id", noteId)], ct);
+    }
+
+    /// <summary>Голова заметки по пути в vault.</summary>
+    public async Task<ObsidianNote?> GetNoteByPathAsync(string path, CancellationToken ct = default)
+    {
+        string normalized = NormalizePath(path);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        return await ReadNoteAsync(
+            connection,
+            null,
+            "vault_id = $vault AND path = $path",
+            [("$vault", VaultId), ("$path", normalized)],
+            ct);
+    }
+
+    /// <summary>Заметки vault (можно ограничить префиксом пути).</summary>
+    public async Task<IReadOnlyList<ObsidianNote>> ListNotesAsync(
+        string? pathPrefix = null,
+        int limit = 500,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        if (string.IsNullOrWhiteSpace(pathPrefix))
+        {
+            command.CommandText = """
+                SELECT id, vault_id, path, head_change_id, head_content, head_hash, created_at, updated_at
+                FROM notes WHERE vault_id = $vault ORDER BY path LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$vault", VaultId);
+        }
+        else
+        {
+            command.CommandText = """
+                SELECT id, vault_id, path, head_change_id, head_content, head_hash, created_at, updated_at
+                FROM notes WHERE vault_id = $vault AND path LIKE $prefix ORDER BY path LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$vault", VaultId);
+            command.Parameters.AddWithValue("$prefix", EscapeLike(NormalizePath(pathPrefix)) + "%");
+        }
+
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianNote> notes = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            notes.Add(ReadNote(reader));
+        }
+
+        return notes;
+    }
+
+    /// <summary>Изменение по монотонному идентификатору.</summary>
+    public async Task<ObsidianChange?> GetChangeAsync(long changeId, CancellationToken ct = default)
+    {
+        await using SqliteConnection connection = await OpenAsync(ct);
+        return await ReadChangeAsync(connection, null, "change_id = $id", [("$id", changeId)], ct);
+    }
+
+    /// <summary>История изменений заметки (новые первыми).</summary>
+    public async Task<IReadOnlyList<ObsidianChange>> GetHistoryAsync(
+        string noteId,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT change_id, note_id, source, author, created_at, operation, base_change_id,
+                   before_hash, after_hash, forward_diff, reverse_diff
+            FROM changes WHERE note_id = $id ORDER BY change_id DESC LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$id", noteId);
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianChange> changes = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            changes.Add(ReadChange(reader));
+        }
+
+        return changes;
+    }
+
+    /// <summary>Изменения после курсора (по возрастанию id) — для канала синхронизации.</summary>
+    public async Task<IReadOnlyList<ObsidianChange>> GetChangesSinceAsync(
+        long sinceChangeId,
+        int limit,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT change_id, note_id, source, author, created_at, operation, base_change_id,
+                   before_hash, after_hash, forward_diff, reverse_diff
+            FROM changes WHERE change_id > $since ORDER BY change_id LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$since", sinceChangeId);
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianChange> changes = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            changes.Add(ReadChange(reader));
+        }
+
+        return changes;
+    }
+
+    /// <summary>Зарегистрированные конфликты заметки (новые первыми).</summary>
+    public async Task<IReadOnlyList<ObsidianConflict>> GetConflictsAsync(
+        string noteId,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, note_id, detected_at, source, base_change_id, head_change_id, losing_content, note
+            FROM conflicts WHERE note_id = $id ORDER BY id DESC LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$id", noteId);
+        command.Parameters.AddWithValue("$limit", limit);
+        List<ObsidianConflict> conflicts = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            conflicts.Add(new ObsidianConflict(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                ParseTimestamp(reader.GetString(2)),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetInt64(4),
+                reader.GetInt64(5),
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7)));
+        }
+
+        return conflicts;
+    }
+
+    /// <summary>Создаёт или обновляет заметку: голова и изменение в истории.</summary>
+    public Task<ObsidianWriteResult> WriteAsync(ObsidianWriteRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateAuthor(request.Author);
+        ValidateSource(request.Source);
+        return SaveAsync(request.Path, request.Content, request.Source, request.Author, request.BaseChangeId, appendContent: false, ct);
+    }
+
+    /// <summary>Дописывает содержимое в конец заметки (база — текущая голова).</summary>
+    public Task<ObsidianWriteResult> AppendAsync(ObsidianAppendRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateAuthor(request.Author);
+        ValidateSource(request.Source);
+        return SaveAsync(request.Path, request.Content, request.Source, request.Author, baseChangeId: null, appendContent: true, ct);
+    }
+
+    /// <summary>Двигает курсор клиента вперёд (назад не откатывает).</summary>
+    public async Task<ObsidianCursor> SetCursorAsync(
+        string clientId,
+        long lastChangeId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
+        ArgumentOutOfRangeException.ThrowIfNegative(lastChangeId);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO cursors (client_id, last_change_id, updated_at) VALUES ($client, $last, $updated)
+            ON CONFLICT (client_id) DO UPDATE SET
+                last_change_id = MAX(cursors.last_change_id, excluded.last_change_id),
+                updated_at = excluded.updated_at;
+            """;
+        command.Parameters.AddWithValue("$client", clientId.Trim());
+        command.Parameters.AddWithValue("$last", lastChangeId);
+        command.Parameters.AddWithValue("$updated", FormatTimestamp(now));
+        await command.ExecuteNonQueryAsync(ct);
+        return (await GetCursorAsync(clientId.Trim(), ct))!;
+    }
+
+    /// <summary>Курсор клиента; <c>null</c>, если клиент ещё не синхронизировался.</summary>
+    public async Task<ObsidianCursor?> GetCursorAsync(string clientId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT client_id, last_change_id, updated_at FROM cursors WHERE client_id = $client;";
+        command.Parameters.AddWithValue("$client", clientId.Trim());
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+        {
+            return null;
+        }
+
+        return new ObsidianCursor(reader.GetString(0), reader.GetInt64(1), ParseTimestamp(reader.GetString(2)));
+    }
+
+    /// <summary>
+    /// Есть ли у заметки несинхронизированные изменения: курсоров нет или максимальный
+    /// курсор отстаёт от головы (<c>pendingSync</c> из спеки).
+    /// </summary>
+    public async Task<bool> GetPendingSyncAsync(string noteId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        await using SqliteConnection connection = await OpenAsync(ct);
+        ObsidianNote? note = await ReadNoteAsync(connection, null, "id = $id", [("$id", noteId)], ct);
+        if (note is null)
+        {
+            return false;
+        }
+
+        long cursorCount = Convert.ToInt64(await ScalarAsync(connection, null, "SELECT COUNT(*) FROM cursors;", ct), CultureInfo.InvariantCulture);
+        long maxCursor = cursorCount == 0
+            ? 0
+            : Convert.ToInt64(await ScalarAsync(connection, null, "SELECT COALESCE(MAX(last_change_id), 0) FROM cursors;", ct), CultureInfo.InvariantCulture);
+        return cursorCount == 0 || maxCursor < note.HeadChangeId;
+    }
+
+    /// <summary>
+    /// Восстанавливает исходный (пустой) документ, проходя обратные диффы от головы назад
+    /// до изменения <c>create</c>.
+    /// </summary>
+    public async Task<string> ReconstructOriginalAsync(string noteId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(noteId);
+        ObsidianNote? note = await GetNoteByIdAsync(noteId, ct)
+            ?? throw new InvalidOperationException($"Заметка {noteId} не найдена в БД obsidian.sqlite.");
+        await using SqliteConnection connection = await OpenAsync(ct);
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT change_id, operation, reverse_diff FROM changes
+            WHERE note_id = $id ORDER BY change_id DESC;
+            """;
+        command.Parameters.AddWithValue("$id", noteId);
+        string current = note.HeadContent;
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            string operation = reader.GetString(1);
+            if (string.Equals(operation, ObsidianOperations.Create, StringComparison.Ordinal))
+            {
+                // До создания заметки документа не было: обратная цепочка ведёт к пустому тексту.
+                current = string.Empty;
+                break;
+            }
+
+            if (!reader.IsDBNull(2))
+            {
+                current = ObsidianDiff.ApplyReverse(current, reader.GetString(2));
+            }
+        }
+
+        return current;
+    }
+
+    private async Task<ObsidianWriteResult> SaveAsync(
+        string path,
+        string content,
+        string source,
+        string author,
+        long? baseChangeId,
+        bool appendContent,
+        CancellationToken ct)
+    {
+        string normalizedPath = NormalizePath(path);
+        ArgumentNullException.ThrowIfNull(content);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await using SqliteConnection connection = await OpenAsync(ct);
+        await using SqliteTransaction transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        ObsidianNote? note = await ReadNoteAsync(connection, transaction, "vault_id = $vault AND path = $path",
+            [("$vault", VaultId), ("$path", normalizedPath)], ct);
+
+        if (note is not null && appendContent)
+        {
+            content = note.HeadContent + content;
+        }
+
+        if (note is null)
+        {
+            string noteId = Guid.NewGuid().ToString("D");
+            string hash = ObsidianDiff.Hash(content);
+            await ExecuteAsync(connection, transaction, """
+                INSERT INTO notes (id, vault_id, path, head_change_id, head_content, head_hash, created_at, updated_at)
+                VALUES ($id, $vault, $path, 0, $content, $hash, $created, $updated);
+                """, ct,
+                ("$id", noteId), ("$vault", VaultId), ("$path", normalizedPath), ("$content", content),
+                ("$hash", hash), ("$created", FormatTimestamp(now)), ("$updated", FormatTimestamp(now)));
+            long changeId = await InsertChangeAsync(
+                connection, transaction, noteId, source, author, now, ObsidianOperations.Create,
+                baseChangeId: null, beforeHash: null, afterHash: hash, forwardDiff: null, reverseDiff: null, ct);
+            await ExecuteAsync(connection, transaction,
+                "UPDATE notes SET head_change_id = $change WHERE id = $id;", ct,
+                ("$change", changeId), ("$id", noteId));
+            ObsidianNote createdNote = new(noteId, VaultId, normalizedPath, changeId, content, hash, now, now);
+            ObsidianChange? createdChange = await ReadChangeAsync(connection, transaction, "change_id = $id",
+                [("$id", changeId)], ct);
+            await transaction.CommitAsync(ct);
+            return new ObsidianWriteResult(createdNote, createdChange, Conflict: null, Created: true, Changed: true);
+        }
+
+        if (string.Equals(note.HeadContent, content, StringComparison.Ordinal))
+        {
+            await transaction.CommitAsync(ct);
+            return new ObsidianWriteResult(note, Change: null, Conflict: null, Created: false, Changed: false);
+        }
+
+        if (baseChangeId is long baseId && baseId != note.HeadChangeId)
+        {
+            string noteText = $"конфликт: правка «{author}» (источник: {source}) на базе изменения "
+                + $"{baseId}, головой осталось изменение {note.HeadChangeId}";
+            long conflictId = await InsertConflictAsync(
+                connection, transaction, note.Id, now, source, baseId, note.HeadChangeId, content, noteText, ct);
+            await transaction.CommitAsync(ct);
+            ObsidianConflict conflict = new(
+                conflictId, note.Id, now, source, baseId, note.HeadChangeId, content, noteText);
+            return new ObsidianWriteResult(note, Change: null, Conflict: conflict, Created: false, Changed: false);
+        }
+
+        string operation = appendContent ? ObsidianOperations.Append : ObsidianOperations.Update;
+        ObsidianDiffPair diff = ObsidianDiff.Create(note.HeadContent, content);
+        string afterHash = ObsidianDiff.Hash(content);
+        long insertedChangeId = await InsertChangeAsync(
+            connection, transaction, note.Id, source, author, now, operation,
+            baseChangeId ?? note.HeadChangeId, note.HeadHash, afterHash, diff.ForwardDiff, diff.ReverseDiff, ct);
+        await ExecuteAsync(connection, transaction, """
+            UPDATE notes SET head_change_id = $change, head_content = $content, head_hash = $hash, updated_at = $updated
+            WHERE id = $id;
+            """, ct,
+            ("$change", insertedChangeId), ("$content", content), ("$hash", afterHash),
+            ("$updated", FormatTimestamp(now)), ("$id", note.Id));
+        ObsidianNote updatedNote = note with
+        {
+            HeadChangeId = insertedChangeId,
+            HeadContent = content,
+            HeadHash = afterHash,
+            UpdatedAt = now,
+        };
+        ObsidianChange? change = await ReadChangeAsync(connection, transaction, "change_id = $id",
+            [("$id", insertedChangeId)], ct);
+        await transaction.CommitAsync(ct);
+        return new ObsidianWriteResult(updatedNote, change, Conflict: null, Created: false, Changed: true);
+    }
+
+    private void Initialize()
+    {
+        using SqliteConnection connection = (SqliteConnection)OpenConnection();
+        connection.Open();
+        using (SqliteCommand pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA journal_mode=WAL;";
+            pragma.ExecuteScalar();
+        }
+
+        long version = Convert.ToInt64(QueryScalar(connection, "PRAGMA user_version;"), CultureInfo.InvariantCulture);
+        if (version > CurrentSchemaVersion)
+        {
+            throw new InvalidOperationException(
+                $"Схема obsidian.sqlite версии {version} новее поддерживаемой {CurrentSchemaVersion}.");
+        }
+
+        if (version < CurrentSchemaVersion)
+        {
+            using SqliteCommand schema = connection.CreateCommand();
+            schema.CommandText = Schema;
+            schema.ExecuteNonQuery();
+            using SqliteCommand stamp = connection.CreateCommand();
+            stamp.CommandText = $"PRAGMA user_version={CurrentSchemaVersion};";
+            stamp.ExecuteNonQuery();
+        }
+    }
+
+    private SqliteConnection OpenConnection()
+    {
+        return new SqliteConnection(_connectionString);
+    }
+
+    private async Task<SqliteConnection> OpenAsync(CancellationToken ct)
+    {
+        SqliteConnection connection = OpenConnection();
+        await connection.OpenAsync(ct);
+        using SqliteCommand pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+        await pragma.ExecuteNonQueryAsync(ct);
+        return connection;
+    }
+
+    private static object? QueryScalar(SqliteConnection connection, string sql)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        return command.ExecuteScalar();
+    }
+
+    private static async Task<object?> ScalarAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string sql,
+        CancellationToken ct)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync(ct);
+    }
+
+    private static async Task ExecuteAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string sql,
+        CancellationToken ct,
+        params (string Name, object? Value)[] parameters)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        foreach (var parameter in parameters)
+        {
+            command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
+        }
+
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<long> InsertChangeAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string noteId,
+        string source,
+        string author,
+        DateTimeOffset createdAt,
+        string operation,
+        long? baseChangeId,
+        string? beforeHash,
+        string afterHash,
+        string? forwardDiff,
+        string? reverseDiff,
+        CancellationToken ct)
+    {
+        await ExecuteAsync(connection, transaction, """
+            INSERT INTO changes (note_id, source, author, created_at, operation, base_change_id,
+                                 before_hash, after_hash, forward_diff, reverse_diff)
+            VALUES ($note, $source, $author, $created, $operation, $base, $before, $after, $forward, $reverse);
+            """, ct,
+            ("$note", noteId), ("$source", source), ("$author", author), ("$created", FormatTimestamp(createdAt)),
+            ("$operation", operation), ("$base", baseChangeId), ("$before", beforeHash), ("$after", afterHash),
+            ("$forward", forwardDiff), ("$reverse", reverseDiff));
+        object? id = await ScalarAsync(connection, transaction, "SELECT last_insert_rowid();", ct);
+        return Convert.ToInt64(id, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<long> InsertConflictAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string noteId,
+        DateTimeOffset detectedAt,
+        string source,
+        long? baseChangeId,
+        long headChangeId,
+        string losingContent,
+        string? note,
+        CancellationToken ct)
+    {
+        await ExecuteAsync(connection, transaction, """
+            INSERT INTO conflicts (note_id, detected_at, source, base_change_id, head_change_id, losing_content, note)
+            VALUES ($noteId, $detected, $source, $base, $head, $losing, $note);
+            """, ct,
+            ("$noteId", noteId), ("$detected", FormatTimestamp(detectedAt)), ("$source", source),
+            ("$base", baseChangeId), ("$head", headChangeId), ("$losing", losingContent), ("$note", note));
+        object? id = await ScalarAsync(connection, transaction, "SELECT last_insert_rowid();", ct);
+        return Convert.ToInt64(id, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<ObsidianNote?> ReadNoteAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string condition,
+        IEnumerable<(string Name, object? Value)> parameters,
+        CancellationToken ct)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            SELECT id, vault_id, path, head_change_id, head_content, head_hash, created_at, updated_at
+            FROM notes WHERE {condition} LIMIT 1;
+            """;
+        foreach (var parameter in parameters)
+        {
+            command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
+        }
+
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadNote(reader) : null;
+    }
+
+    private static async Task<ObsidianChange?> ReadChangeAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string condition,
+        IEnumerable<(string Name, object? Value)> parameters,
+        CancellationToken ct)
+    {
+        using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            SELECT change_id, note_id, source, author, created_at, operation, base_change_id,
+                   before_hash, after_hash, forward_diff, reverse_diff
+            FROM changes WHERE {condition} LIMIT 1;
+            """;
+        foreach (var parameter in parameters)
+        {
+            command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
+        }
+
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadChange(reader) : null;
+    }
+
+    private static ObsidianNote ReadNote(SqliteDataReader reader)
+    {
+        return new ObsidianNote(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetInt64(3),
+            reader.GetString(4),
+            reader.GetString(5),
+            ParseTimestamp(reader.GetString(6)),
+            ParseTimestamp(reader.GetString(7)));
+    }
+
+    private static ObsidianChange ReadChange(SqliteDataReader reader)
+    {
+        return new ObsidianChange(
+            reader.GetInt64(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            ParseTimestamp(reader.GetString(4)),
+            reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetInt64(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.IsDBNull(10) ? null : reader.GetString(10));
+    }
+
+    private static string FormatTimestamp(DateTimeOffset value)
+        => value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+
+    private static DateTimeOffset ParseTimestamp(string value)
+        => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+    private static string NormalizePath(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        return path.Replace('\\', '/').Trim().Trim('/');
+    }
+
+    private static string EscapeLike(string value)
+        => value.Replace("%", "\\%").Replace("_", "\\_");
+
+    private static void ValidateAuthor(string author)
+        => ArgumentException.ThrowIfNullOrWhiteSpace(author);
+
+    private static void ValidateSource(string source)
+        => ArgumentException.ThrowIfNullOrWhiteSpace(source);
+}

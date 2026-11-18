@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Kouki.Module.Obsidian/Kouki.Module.Obsidian.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Kouki.Module.Obsidian.Tests/Kouki.Module.Obsidian.Tests.csproj" />
+  </Folder>
+</Solution>
