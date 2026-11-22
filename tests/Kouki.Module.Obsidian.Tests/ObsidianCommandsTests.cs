@@ -307,6 +307,25 @@ public sealed class ObsidianCommandsTests : IDisposable
     }
 
     [Fact]
+    public async Task Search_hybrid_mode_finds_notes_by_keywords_and_natural_language()
+    {
+        await _store.WriteAsync(WriteRequest("recipes/pizza.md", "Рецепт пиццы: сыр, тесто, томаты, выпекать 15 минут"));
+        await _store.WriteAsync(WriteRequest("projects/kouki.md", "Архитектура ядра Kouki: модули подключаются через плагин-хост"));
+
+        JsonObject result = await RouteAsync("obsidian_search", new JsonObject
+        {
+            ["query"] = "какой рецепт пиццы в заметках?",
+            ["mode"] = "hybrid"
+        });
+
+        Assert.True((int)result["count"]! >= 1);
+        JsonArray hits = Assert.IsType<JsonArray>(result["hits"]);
+        JsonObject hit = Assert.IsType<JsonObject>(hits[0]);
+        Assert.Equal("recipes/pizza.md", (string?)hit["path"]);
+        Assert.True((double)hit["score"]! > 0);
+    }
+
+    [Fact]
     public async Task History_returns_changes_conflicts_and_cursor_info()
     {
         ObsidianWriteResult created = await _store.WriteAsync(WriteRequest("notes/a.md", "версия 1"));

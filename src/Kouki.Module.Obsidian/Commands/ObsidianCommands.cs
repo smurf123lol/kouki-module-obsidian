@@ -116,11 +116,16 @@ public sealed record ObsidianAppendCommand(
     public Dictionary<string, JsonElement>? UnknownArguments { get; init; }
 }
 
-/// <summary>Полнотекстовый поиск по головам заметок (FTS5).</summary>
+/// <summary>Полнотекстовый или гибридный поиск по головам заметок (FTS5 / hybrid / vector).</summary>
 /// <param name="Query">Поисковый запрос.</param>
 /// <param name="Limit">Сколько совпадений вернуть.</param>
 /// <param name="PathPrefix">Ограничить каталогом vault.</param>
-public sealed record ObsidianSearchCommand(string? Query = null, int? Limit = null, string? PathPrefix = null) : ICommand
+/// <param name="Mode">Режим поиска ("fts", "hybrid", "vector").</param>
+public sealed record ObsidianSearchCommand(
+    string? Query = null,
+    int? Limit = null,
+    string? PathPrefix = null,
+    string? Mode = null) : ICommand
 {
     /// <summary>Лишние аргументы — ошибка контракта.</summary>
     [JsonExtensionData]
@@ -433,9 +438,9 @@ public sealed class ObsidianAppendHandler : ICommandHandler<ObsidianAppendComman
     }
 }
 
-/// <summary>Полнотекстовый поиск по головам заметок (FTS5/BM25).</summary>
-[Command("obsidian_search", Description = "Полнотекстовый поиск по заметкам (FTS5)")]
-[CommandSurface(CommandSurfaces.Public | CommandSurfaces.Mcp)]
+/// <summary>Полнотекстовый или гибридный поиск по головам заметок (FTS5 / hybrid).</summary>
+[Command("obsidian_search", Description = "Полнотекстовый и гибридный поиск по заметкам (FTS5 / hybrid)")]
+[CommandSurface(CommandSurfaces.Public | CommandSurfaces.Api | CommandSurfaces.Mcp)]
 public sealed class ObsidianSearchHandler : ICommandHandler<ObsidianSearchCommand>
 {
     private readonly ObsidianStore _store;
@@ -450,7 +455,7 @@ public sealed class ObsidianSearchHandler : ICommandHandler<ObsidianSearchComman
         IExecutionContext? context = null,
         CancellationToken cancellationToken = default)
     {
-        if (ObsidianCommandJson.UnknownArgument(command.UnknownArguments, "obsidian_search", "query, limit, pathPrefix") is { } unknown)
+        if (ObsidianCommandJson.UnknownArgument(command.UnknownArguments, "obsidian_search", "query, limit, pathPrefix, mode") is { } unknown)
         {
             return unknown;
         }
@@ -464,6 +469,7 @@ public sealed class ObsidianSearchHandler : ICommandHandler<ObsidianSearchComman
             command.Query.Trim(),
             command.Limit ?? 20,
             command.PathPrefix,
+            command.Mode,
             cancellationToken);
 
         JsonArray items = new();

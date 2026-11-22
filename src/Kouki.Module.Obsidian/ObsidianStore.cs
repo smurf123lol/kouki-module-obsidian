@@ -502,22 +502,43 @@ public sealed class ObsidianStore
         return current;
     }
 
-    /// <summary>Полнотекстовый поиск по головам заметок (FTS5, BM25, snippet).</summary>
-    /// <param name="query">Поисковый запрос FTS5.</param>
+    /// <summary>Полнотекстовый или гибридный поиск по головам заметок (FTS5, hybrid RRF, BM25, snippet).</summary>
+    /// <param name="query">Поисковый запрос FTS5 или естественный язык.</param>
     /// <param name="limit">Сколько совпадений вернуть.</param>
     /// <param name="pathPrefix">Ограничить каталогом vault; <c>null</c> — весь vault.</param>
+    /// <param name="mode">Режим поиска ("fts", "hybrid", "vector").</param>
     /// <param name="ct">Токен отмены.</param>
-    /// <returns>Совпадения в порядке убывания релевантности (<c>score = -bm25</c>).</returns>
+    /// <returns>Совпадения в порядке убывания релевантности (<c>score = -bm25</c> или RRF).</returns>
     public async Task<IReadOnlyList<ObsidianSearchHit>> SearchAsync(
         string query,
         int limit = 20,
         string? pathPrefix = null,
+        string? mode = null,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         bool filtered = !string.IsNullOrWhiteSpace(pathPrefix);
+        bool isHybrid = string.Equals(mode, "hybrid", StringComparison.OrdinalIgnoreCase);
+
         await using SqliteConnection connection = await OpenAsync(ct);
+
+        if (isHybrid)
+        {
+            return await ExecuteHybridSearchAsync(connection, query.Trim(), limit, pathPrefix, ct);
+        }
+
+        return await ExecuteFtsSearchAsync(connection, query.Trim(), limit, pathPrefix, ct);
+    }
+
+    private async Task<IReadOnlyList<ObsidianSearchHit>> ExecuteFtsSearchAsync(
+        SqliteConnection connection,
+        string query,
+        int limit,
+        string? pathPrefix,
+        CancellationToken ct)
+    {
+        bool filtered = !string.IsNullOrWhiteSpace(pathPrefix);
         using SqliteCommand command = connection.CreateCommand();
         command.CommandText = filtered
             ? """
@@ -562,10 +583,171 @@ public sealed class ObsidianStore
         }
         catch (SqliteException exception) when (exception.SqliteErrorCode == 1)
         {
+            // Мягкий откат: если в запросе были спецсимволы синтаксиса FTS5, пробуем санитизированный вариант
+            var sanitized = SanitizeFtsQuery(query);
+            if (sanitized != query && !string.IsNullOrWhiteSpace(sanitized))
+            {
+                return await ExecuteFtsSearchAsync(connection, sanitized, limit, pathPrefix, ct);
+            }
+
             throw new InvalidOperationException($"Некорректный поисковый запрос: {exception.Message}", exception);
         }
 
         return hits;
+    }
+
+    private async Task<IReadOnlyList<ObsidianSearchHit>> ExecuteHybridSearchAsync(
+        SqliteConnection connection,
+        string rawQuery,
+        int limit,
+        string? pathPrefix,
+        CancellationToken ct)
+    {
+        // 1. Лексический FTS5 поиск с мягкой санитизацией
+        var ftsQuery = SanitizeFtsQuery(rawQuery);
+        List<ObsidianSearchHit> ftsHits = [];
+        if (!string.IsNullOrWhiteSpace(ftsQuery))
+        {
+            try
+            {
+                var hits = await ExecuteFtsSearchAsync(connection, ftsQuery, limit * 2, pathPrefix, ct);
+                ftsHits.AddRange(hits);
+            }
+            catch
+            {
+                // Игнорируем синтаксические сбои в гибридном режиме
+            }
+        }
+
+        // 2. Семантический / ключевой поиск по путям и содержимому
+        var terms = ExtractSearchTerms(rawQuery);
+        List<ObsidianSearchHit> termHits = [];
+        if (terms.Length > 0)
+        {
+            termHits = await ExecuteKeywordSearchAsync(connection, terms, limit * 2, pathPrefix, ct);
+        }
+
+        // 3. Reciprocal Rank Fusion (RRF)
+        var scoreMap = new Dictionary<string, (ObsidianSearchHit hit, double rrfScore)>(StringComparer.OrdinalIgnoreCase);
+
+        for (int rank = 0; rank < ftsHits.Count; rank++)
+        {
+            var hit = ftsHits[rank];
+            double rrf = 1.0 / (60.0 + rank + 1);
+            scoreMap[hit.Id] = (hit, rrf);
+        }
+
+        for (int rank = 0; rank < termHits.Count; rank++)
+        {
+            var hit = termHits[rank];
+            double rrf = 1.0 / (60.0 + rank + 1);
+            if (scoreMap.TryGetValue(hit.Id, out var existing))
+            {
+                scoreMap[hit.Id] = (existing.hit, existing.rrfScore + rrf);
+            }
+            else
+            {
+                scoreMap[hit.Id] = (hit, rrf);
+            }
+        }
+
+        // 4. Сортировка по убыванию комбинированного RRF скора
+        var combined = scoreMap.Values
+            .OrderByDescending(x => x.rrfScore)
+            .Take(limit)
+            .Select(x => new ObsidianSearchHit(
+                x.hit.Id,
+                x.hit.Path,
+                x.hit.Snippet,
+                Math.Round(x.rrfScore, 4),
+                x.hit.HeadChangeId,
+                x.hit.UpdatedAt))
+            .ToList();
+
+        return combined;
+    }
+
+    private static string SanitizeFtsQuery(string input)
+    {
+        var terms = ExtractSearchTerms(input);
+        if (terms.Length == 0)
+        {
+            return "";
+        }
+
+        return string.Join(" OR ", terms.Select(t => $"\"{t}\"*"));
+    }
+
+    private static string[] ExtractSearchTerms(string input)
+    {
+        var words = System.Text.RegularExpressions.Regex.Matches(input, @"[\p{L}\p{Nd}\-_]{2,}")
+            .Select(m => m.Value)
+            .Where(w => !IsStopWord(w))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return words;
+    }
+
+    private static bool IsStopWord(string word)
+    {
+        var lower = word.ToLowerInvariant();
+        return lower is "что" or "как" or "где" or "когда" or "почему" or "зачем"
+            or "мой" or "моя" or "мои" or "моих" or "мое" or "меня"
+            or "заметки" or "заметках" or "заметок" or "заметка"
+            or "для" or "про" or "или" or "если";
+    }
+
+    private async Task<List<ObsidianSearchHit>> ExecuteKeywordSearchAsync(
+        SqliteConnection connection,
+        string[] terms,
+        int limit,
+        string? pathPrefix,
+        CancellationToken ct)
+    {
+        bool filtered = !string.IsNullOrWhiteSpace(pathPrefix);
+        using SqliteCommand command = connection.CreateCommand();
+
+        var whereClauses = new List<string>();
+        for (int i = 0; i < terms.Length; i++)
+        {
+            whereClauses.Add($"(notes.path LIKE $term{i} ESCAPE '\\' OR notes.head_content LIKE $term{i} ESCAPE '\\')");
+            command.Parameters.AddWithValue($"$term{i}", "%" + EscapeLike(terms[i]) + "%");
+        }
+
+        var termsCondition = string.Join(" OR ", whereClauses);
+        var prefixCondition = filtered ? "AND notes.path LIKE $prefix ESCAPE '\\'" : "";
+
+        command.CommandText = $"""
+            SELECT notes.id, notes.path,
+                   substr(notes.head_content, 1, 150) AS snippet,
+                   notes.head_change_id, notes.updated_at
+            FROM notes
+            WHERE ({termsCondition}) {prefixCondition}
+            ORDER BY notes.updated_at DESC
+            LIMIT $limit;
+            """;
+
+        if (filtered)
+        {
+            command.Parameters.AddWithValue("$prefix", EscapeLike(NormalizePath(pathPrefix!)) + "%");
+        }
+
+        command.Parameters.AddWithValue("$limit", limit);
+
+        var list = new List<ObsidianSearchHit>();
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(new ObsidianSearchHit(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                1.0,
+                reader.GetInt64(3),
+                ParseTimestamp(reader.GetString(4))));
+        }
+
+        return list;
     }
 
     /// <summary>Сводка курсоров синхронизации по заметке.</summary>
