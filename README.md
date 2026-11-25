@@ -4,16 +4,16 @@
 Файлы vault пишет только расширение Obsidian; модуль хранит экземпляр заметки и историю
 изменений обратимыми диффами в своей БД `obsidian.sqlite`.
 
-Спецификация: `../notes-updated/Спецификации/Спецификация — T140 (модуль Obsidian v2: источник правды и канал синхронизации).md`.
+Спецификация: `../../kouki-knowledge/docs/specs/Спецификация — T140 (модуль Obsidian v2: источник правды и канал синхронизации).md`.
 
 ## Сборка и тесты
 
 ```bash
-dotnet build kouki-module-obsidian.slnx --artifacts-path ../_scratch/artifacts-t140 -m:1 -nodeReuse:false
-dotnet test tests/Kouki.Module.Obsidian.Tests/Kouki.Module.Obsidian.Tests.csproj --artifacts-path ../_scratch/artifacts-t140 -m:1 -nodeReuse:false
+dotnet build kouki-module-obsidian.slnx --artifacts-path ../../_scratch/art-obsidian -m:1 -nodeReuse:false
+dotnet test tests/Kouki.Module.Obsidian.Tests/Kouki.Module.Obsidian.Tests.csproj --artifacts-path ../../_scratch/art-obsidian -m:1 -nodeReuse:false
 ```
 
-Модуль ссылается на проекты ядра `../../Kouki/Kouki.Shimi`, `../../Kouki/Kouki.Mugura`,
+Модуль ссылается на проекты ядра `../../Kouki/Shimi`, `../../Kouki/Kouki.Mugura`,
 `../../Kouki/Kouki.Kagedama.Contracts` и не меняет `Kouki.slnx`/`Kouki.Tests`.
 
 ## module.json
